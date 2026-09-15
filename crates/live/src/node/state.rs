@@ -13,10 +13,17 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU8, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
 };
+
+use nautilus_model::identifiers::InstrumentId;
+use parking_lot::Mutex;
+use rust_decimal::Decimal;
 
 use super::metrics::{RunnerMetrics, RunnerMetricsSnapshot};
 
@@ -117,6 +124,7 @@ pub(super) enum RunningTransition {
 pub struct LiveNodeHandle {
     control: Arc<AtomicU8>,
     pub(crate) metrics: Arc<RunnerMetrics>,
+    risk_notional_updates: Arc<Mutex<HashMap<InstrumentId, Decimal>>>,
 }
 
 impl Default for LiveNodeHandle {
@@ -132,6 +140,7 @@ impl LiveNodeHandle {
         Self {
             control: Arc::new(AtomicU8::new(NodeState::Idle.as_u8())),
             metrics: Arc::new(RunnerMetrics::default()),
+            risk_notional_updates: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -198,6 +207,29 @@ impl LiveNodeHandle {
     pub fn stop(&self) {
         self.control.fetch_or(STOP_REQUESTED, Ordering::AcqRel);
     }
+
+    /// Queues a positive per-order notional ceiling for the live risk engine.
+    ///
+    /// Repeated updates for one instrument are coalesced before the node's next
+    /// maintenance tick. The live event-loop thread applies the change, avoiding
+    /// cross-thread access to the risk engine's `Rc<RefCell<_>>` state.
+    pub fn set_max_notional_per_order(
+        &self,
+        instrument_id: InstrumentId,
+        max_notional: Decimal,
+    ) -> anyhow::Result<()> {
+        if max_notional <= Decimal::ZERO {
+            anyhow::bail!("max_notional must be positive");
+        }
+        self.risk_notional_updates
+            .lock()
+            .insert(instrument_id, max_notional);
+        Ok(())
+    }
+
+    pub(crate) fn take_risk_notional_updates(&self) -> HashMap<InstrumentId, Decimal> {
+        std::mem::take(&mut *self.risk_notional_updates.lock())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,5 +247,50 @@ impl EngineConnectionStatus {
             Self::StopRequested => Some("Stop signal received during startup"),
             Self::ShutdownRequested => Some("Shutdown signal received during startup"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_model::identifiers::InstrumentId;
+    use rstest::rstest;
+    use rust_decimal_macros::dec;
+
+    use super::LiveNodeHandle;
+
+    #[rstest]
+    fn risk_notional_updates_are_shared_and_coalesced() {
+        let handle = LiveNodeHandle::new();
+        let cloned = handle.clone();
+        let instrument_id = InstrumentId::from("AAPL.XNAS");
+
+        handle
+            .set_max_notional_per_order(instrument_id, dec!(10000))
+            .unwrap();
+        cloned
+            .set_max_notional_per_order(instrument_id, dec!(7500))
+            .unwrap();
+
+        let updates = handle.take_risk_notional_updates();
+        assert_eq!(updates.get(&instrument_id), Some(&dec!(7500)));
+        assert!(cloned.take_risk_notional_updates().is_empty());
+    }
+
+    #[rstest]
+    fn risk_notional_update_must_be_positive() {
+        let handle = LiveNodeHandle::new();
+        let instrument_id = InstrumentId::from("AAPL.XNAS");
+
+        assert!(
+            handle
+                .set_max_notional_per_order(instrument_id, dec!(0))
+                .is_err()
+        );
+        assert!(
+            handle
+                .set_max_notional_per_order(instrument_id, dec!(-1))
+                .is_err()
+        );
+        assert!(handle.take_risk_notional_updates().is_empty());
     }
 }

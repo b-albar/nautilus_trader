@@ -33,6 +33,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rust_decimal::Decimal;
+
 use nautilus_common::{
     actor::data_actor::ImportableActorConfig,
     cache::CacheConfig,
@@ -172,6 +174,19 @@ impl PyLiveNodeHandle {
     #[pyo3(name = "stop")]
     fn py_stop(&self) {
         self.inner.stop();
+    }
+
+    /// Queues a positive per-order notional ceiling for the live risk engine.
+    #[pyo3(name = "set_max_notional_per_order")]
+    fn py_set_max_notional_per_order(
+        &self,
+        instrument_id: InstrumentId,
+        max_notional: &str,
+    ) -> PyResult<()> {
+        let max_notional = Decimal::from_str(max_notional).map_err(to_pyvalue_err)?;
+        self.inner
+            .set_max_notional_per_order(instrument_id, max_notional)
+            .map_err(to_pyruntime_err)
     }
 
     /// Returns whether a stop has been requested.

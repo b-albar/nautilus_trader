@@ -620,6 +620,15 @@ impl LiveNode {
         }
     }
 
+    fn apply_pending_risk_updates(&mut self) {
+        for (instrument_id, max_notional) in self.handle.take_risk_notional_updates() {
+            self.kernel
+                .risk_engine()
+                .borrow_mut()
+                .set_max_notional_per_order(instrument_id, max_notional);
+        }
+    }
+
     fn process_system_events(&self, events: Vec<SystemEvent>) {
         for event in events {
             self.process_system_event(event);
@@ -1642,6 +1651,7 @@ impl LiveNode {
                 // starvation). See module docs for design rationale.
                 _ = maintenance_timer.tick(), if is_running => {
                     let maintenance_start = dst::time::Instant::now();
+                    self.apply_pending_risk_updates();
                     metrics.publish_queue_depths(
                         RunnerChannelQueueDepths::from_receivers(
                             &time_evt_rx,

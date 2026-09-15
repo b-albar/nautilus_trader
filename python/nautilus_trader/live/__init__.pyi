@@ -451,6 +451,9 @@ class LiveNodeHandle:
     @property
     def state(self) -> NodeState: ...
     def stop(self) -> None: ...
+    def set_max_notional_per_order(
+        self, instrument_id: model.InstrumentId, max_notional: str
+    ) -> None: ...
 
 @typing.final
 class QueueMonitorConfig:
