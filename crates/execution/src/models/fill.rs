@@ -23,7 +23,7 @@ use std::{
 use madsim::rand::RngCore;
 use nautilus_core::{
     UnixNanos,
-    correctness::{check_in_range_inclusive_f64, check_non_negative_f64},
+    correctness::{check_in_range_inclusive_f64, check_non_negative_f64, check_positive_u64},
 };
 use nautilus_model::{
     data::order::BookOrder,
@@ -59,6 +59,18 @@ pub trait FillModel {
     ///
     /// Returns an error if the model cannot determine whether the order should slip.
     fn is_slipped(&mut self) -> anyhow::Result<bool>;
+
+    /// Returns adverse ticks to apply to one market fill simulation.
+    ///
+    /// The adjustment preserves normal matching prices, including stop triggers.
+    /// Existing models keep their separate one-tick `is_slipped` behavior.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the model cannot determine the tick adjustment.
+    fn market_slippage_ticks(&mut self, _order: &OrderAny) -> anyhow::Result<u32> {
+        Ok(0)
+    }
 
     /// Returns whether limit orders at or inside the spread are fillable.
     ///
@@ -129,6 +141,10 @@ impl FillModel for FillModelHandle {
 
     fn is_slipped(&mut self) -> anyhow::Result<bool> {
         self.0.borrow_mut().is_slipped()
+    }
+
+    fn market_slippage_ticks(&mut self, order: &OrderAny) -> anyhow::Result<u32> {
+        self.0.borrow_mut().market_slippage_ticks(order)
     }
 
     fn fill_limit_inside_spread(&self) -> anyhow::Result<bool> {
@@ -490,6 +506,72 @@ impl FillModel for OneTickSlippageFillModel {
             2,
         );
         Ok(Some(book))
+    }
+}
+
+/// Fill model with configurable adverse ticks for market-order fills.
+///
+/// Each market fill simulation draws once using `prob_slippage`. Priced orders
+/// retain standard matching, and the post-fill one-tick adjustment is disabled.
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.execution")
+)]
+pub struct TickSlippageFillModel {
+    state: ProbabilisticFillState,
+    slippage_ticks: u32,
+}
+
+impl TickSlippageFillModel {
+    /// Creates a new [`TickSlippageFillModel`] instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if ticks are zero or probabilities are outside [0, 1].
+    pub fn new(
+        slippage_ticks: u32,
+        prob_fill_on_limit: f64,
+        prob_slippage: f64,
+        random_seed: Option<u64>,
+    ) -> anyhow::Result<Self> {
+        check_positive_u64(slippage_ticks.into(), "slippage_ticks")?;
+        Ok(Self {
+            state: ProbabilisticFillState::new(prob_fill_on_limit, prob_slippage, random_seed)?,
+            slippage_ticks,
+        })
+    }
+}
+
+impl FillModel for TickSlippageFillModel {
+    fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
+        Ok(self.state.is_limit_filled())
+    }
+
+    fn is_slipped(&mut self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    fn get_orderbook_for_fill_simulation(
+        &mut self,
+        _instrument: &InstrumentAny,
+        _order: &OrderAny,
+        _best_bid: Price,
+        _best_ask: Price,
+    ) -> anyhow::Result<Option<OrderBook>> {
+        Ok(None)
+    }
+
+    fn market_slippage_ticks(&mut self, order: &OrderAny) -> anyhow::Result<u32> {
+        Ok(if order.price().is_none() && self.state.is_slipped() {
+            self.slippage_ticks
+        } else {
+            0
+        })
     }
 }
 
@@ -1296,6 +1378,7 @@ pub enum FillModelAny {
     Default(DefaultFillModel),
     BestPrice(BestPriceFillModel),
     OneTickSlippage(OneTickSlippageFillModel),
+    TickSlippage(TickSlippageFillModel),
     Probabilistic(ProbabilisticFillModel),
     TwoTier(TwoTierFillModel),
     ThreeTier(ThreeTierFillModel),
@@ -1307,11 +1390,19 @@ pub enum FillModelAny {
 }
 
 impl FillModel for FillModelAny {
+    fn market_slippage_ticks(&mut self, order: &OrderAny) -> anyhow::Result<u32> {
+        match self {
+            Self::TickSlippage(model) => model.market_slippage_ticks(order),
+            _ => Ok(0),
+        }
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         match self {
             Self::Default(m) => m.is_limit_filled(),
             Self::BestPrice(m) => m.is_limit_filled(),
             Self::OneTickSlippage(m) => m.is_limit_filled(),
+            Self::TickSlippage(m) => m.is_limit_filled(),
             Self::Probabilistic(m) => m.is_limit_filled(),
             Self::TwoTier(m) => m.is_limit_filled(),
             Self::ThreeTier(m) => m.is_limit_filled(),
@@ -1328,6 +1419,7 @@ impl FillModel for FillModelAny {
             Self::Default(m) => m.fill_limit_inside_spread(),
             Self::BestPrice(m) => m.fill_limit_inside_spread(),
             Self::OneTickSlippage(m) => m.fill_limit_inside_spread(),
+            Self::TickSlippage(m) => m.fill_limit_inside_spread(),
             Self::Probabilistic(m) => m.fill_limit_inside_spread(),
             Self::TwoTier(m) => m.fill_limit_inside_spread(),
             Self::ThreeTier(m) => m.fill_limit_inside_spread(),
@@ -1344,6 +1436,7 @@ impl FillModel for FillModelAny {
             Self::Default(m) => m.is_slipped(),
             Self::BestPrice(m) => m.is_slipped(),
             Self::OneTickSlippage(m) => m.is_slipped(),
+            Self::TickSlippage(m) => m.is_slipped(),
             Self::Probabilistic(m) => m.is_slipped(),
             Self::TwoTier(m) => m.is_slipped(),
             Self::ThreeTier(m) => m.is_slipped(),
@@ -1370,6 +1463,9 @@ impl FillModel for FillModelAny {
                 m.get_orderbook_for_fill_simulation(instrument, order, best_bid, best_ask)
             }
             Self::OneTickSlippage(m) => {
+                m.get_orderbook_for_fill_simulation(instrument, order, best_bid, best_ask)
+            }
+            Self::TickSlippage(m) => {
                 m.get_orderbook_for_fill_simulation(instrument, order, best_bid, best_ask)
             }
             Self::Probabilistic(m) => {
@@ -1412,6 +1508,7 @@ impl Display for FillModelAny {
             Self::Default(m) => write!(f, "{m}"),
             Self::BestPrice(_) => write!(f, "BestPriceFillModel"),
             Self::OneTickSlippage(_) => write!(f, "OneTickSlippageFillModel"),
+            Self::TickSlippage(_) => write!(f, "TickSlippageFillModel"),
             Self::Probabilistic(_) => write!(f, "ProbabilisticFillModel"),
             Self::TwoTier(_) => write!(f, "TwoTierFillModel"),
             Self::ThreeTier(_) => write!(f, "ThreeTierFillModel"),
@@ -1440,6 +1537,89 @@ mod tests {
     fn fill_model() -> DefaultFillModel {
         let seed = 42;
         DefaultFillModel::new(0.5, 0.1, Some(seed)).unwrap()
+    }
+
+    #[rstest]
+    #[case(0.0, 5, 0)]
+    #[case(1.0, 1, 1)]
+    #[case(1.0, 5, 5)]
+    fn test_tick_slippage_probability_and_magnitude(
+        #[case] probability: f64,
+        #[case] ticks: u32,
+        #[case] expected: u32,
+    ) {
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(InstrumentId::from("AUD/USD.SIM"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(1))
+            .build();
+        let mut model = TickSlippageFillModel::new(ticks, 1.0, probability, Some(42)).unwrap();
+        assert_eq!(model.market_slippage_ticks(&order).unwrap(), expected);
+        assert!(!model.is_slipped().unwrap());
+    }
+
+    #[rstest]
+    fn test_tick_slippage_preserves_limit_matching() {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .price(Price::from("0.80010"))
+            .quantity(Quantity::from(100_000))
+            .build();
+        let mut model = TickSlippageFillModel::new(5, 0.0, 1.0, Some(42)).unwrap();
+        assert!(
+            model
+                .get_orderbook_for_fill_simulation(
+                    &instrument,
+                    &order,
+                    Price::from("0.80000"),
+                    Price::from("0.80010"),
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(model.market_slippage_ticks(&order).unwrap(), 0);
+        assert!(!model.is_limit_filled().unwrap());
+        assert!(!model.is_slipped().unwrap());
+    }
+
+    #[rstest]
+    fn test_tick_slippage_seed_and_clone_restart_same_sequence() {
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(InstrumentId::from("AUD/USD.SIM"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(1))
+            .build();
+        let mut model = TickSlippageFillModel::new(7, 1.0, 0.5, Some(42)).unwrap();
+        let draws = |model: &mut TickSlippageFillModel| {
+            (0..64)
+                .map(|_| model.market_slippage_ticks(&order).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let first = draws(&mut model);
+        assert!(first.contains(&0));
+        assert!(first.contains(&7));
+        let mut restarted = model.clone();
+        assert_eq!(first, draws(&mut restarted));
+        assert_ne!(first, draws(&mut model));
+    }
+
+    #[rstest]
+    fn test_tick_slippage_handle_and_enum_delegate_magnitude() {
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(InstrumentId::from("AUD/USD.SIM"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(1))
+            .build();
+        let model = TickSlippageFillModel::new(7, 1.0, 1.0, Some(42)).unwrap();
+        let mut handle = FillModelHandle::from(FillModelAny::TickSlippage(model));
+        assert_eq!(handle.market_slippage_ticks(&order).unwrap(), 7);
+    }
+
+    #[rstest]
+    fn test_tick_slippage_rejects_zero_ticks() {
+        assert!(TickSlippageFillModel::new(0, 1.0, 0.5, Some(42)).is_err());
     }
 
     #[rstest]

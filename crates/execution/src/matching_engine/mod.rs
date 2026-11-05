@@ -48,8 +48,9 @@ use nautilus_model::{
     },
     enums::{
         AccountType, AggregationSource, AggressorSide, BookAction, BookType, ContingencyType,
-        InstrumentCloseType, LiquiditySide, MarketStatus, MarketStatusAction, OmsType, OrderSide,
-        OrderStatus, OrderType, PriceType, RecordFlag, TimeInForce, TriggerType,
+        InstrumentClass, InstrumentCloseType, LiquiditySide, MarketStatus, MarketStatusAction,
+        OmsType, OrderSide, OrderStatus, OrderType, PriceType, RecordFlag, TimeInForce,
+        TriggerType,
     },
     events::{
         OrderAccepted, OrderCancelRejected, OrderCanceled, OrderEventAny, OrderExpired,
@@ -4356,9 +4357,31 @@ impl OrderMatchingEngine {
             None
         };
 
-        if let Some(protection_price) = protection_price {
-            fills = self.filter_fills_by_protection(fills, &order, protection_price);
-        }
+        let (adjusted_fills, book_prices) =
+            match self.prepare_market_fills(&order, fills, protection_price) {
+                Ok(result) => result,
+                Err(e) => {
+                    let reason = format!("Slippage preparation failed: {e}");
+                    log::error!(
+                        "Cannot fill market order {}: {reason}",
+                        order.client_order_id()
+                    );
+
+                    if !order.filled_qty().is_zero()
+                        || self
+                            .cached_filled_qty
+                            .get(&order.client_order_id())
+                            .is_some_and(|quantity| !quantity.is_zero())
+                    {
+                        self.cancel_order(&order, None);
+                    } else {
+                        self.purge_stale_core_entry(order.client_order_id());
+                        self.generate_order_rejected(&order, reason.into());
+                    }
+                    return;
+                }
+            };
+        fills = adjusted_fills;
 
         // Skip consumption for synthetic fill-model books (prices may not exist
         // in the real book) and trigger price fills (gap price may not exist)
@@ -4375,7 +4398,7 @@ impl OrderMatchingEngine {
                 fills,
                 order.order_side(),
                 order.leaves_qty(),
-                None,
+                book_prices.as_deref(),
             );
         }
 
@@ -4393,6 +4416,68 @@ impl OrderMatchingEngine {
         ) {
             log::error!("Cannot fill market order {}: {e}", order.client_order_id());
         }
+    }
+
+    fn prepare_market_fills(
+        &mut self,
+        order: &OrderAny,
+        fills: Vec<(Price, Quantity)>,
+        protection_price: Option<Price>,
+    ) -> anyhow::Result<PreparedMarketFills> {
+        let ticks = if fills.is_empty() {
+            0
+        } else {
+            self.fill_model.market_slippage_ticks(order)?
+        };
+
+        if ticks == 0 {
+            let fills = match protection_price {
+                Some(price) => self.filter_fills_by_protection(fills, order, price),
+                None => fills,
+            };
+            return Ok((fills, None));
+        }
+
+        let offset = self
+            .instrument
+            .price_increment()
+            .raw
+            .checked_mul(ticks.into())
+            .ok_or_else(|| anyhow::anyhow!("Slippage tick offset overflows price range"))?;
+        let mut adjusted = Vec::with_capacity(fills.len());
+        let mut book_prices = Vec::with_capacity(fills.len());
+        for (original, quantity) in fills {
+            let raw = match order.order_side() {
+                OrderSide::Buy => original.raw.checked_add(offset),
+                OrderSide::Sell => original.raw.checked_sub(offset),
+            }
+            .ok_or_else(|| anyhow::anyhow!("Slippage fill overflows price range"))?;
+            let price = Price::from_raw_checked(raw, original.precision)?;
+            anyhow::ensure!(
+                self.instrument.instrument_class() != InstrumentClass::Spot || price.raw > 0,
+                "Slippage produces nonpositive spot price {price}",
+            );
+            anyhow::ensure!(
+                self.instrument
+                    .min_price()
+                    .is_none_or(|minimum| price >= minimum)
+                    && self
+                        .instrument
+                        .max_price()
+                        .is_none_or(|maximum| price <= maximum),
+                "Slippage price {price} exceeds instrument price bounds",
+            );
+
+            if protection_price.is_some_and(|protection| match order.order_side() {
+                OrderSide::Buy => price > protection,
+                OrderSide::Sell => price < protection,
+            }) {
+                continue;
+            }
+            adjusted.push((price, quantity));
+            book_prices.push(original);
+        }
+        Ok((adjusted, Some(book_prices)))
     }
 
     fn filter_fills_by_protection(
@@ -6337,6 +6422,8 @@ impl OrderMatchingEngine {
     }
 }
 
+type PreparedMarketFills = (Vec<(Price, Quantity)>, Option<Vec<Price>>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModifyOutcome {
     Applied,
@@ -6491,7 +6578,10 @@ mod tests {
         identifiers::{AccountId, ClientOrderId, StrategyId, TradeId, TraderId, VenueOrderId},
         instruments::{
             Instrument, InstrumentAny,
-            stubs::{crypto_option_btc_deribit, crypto_perpetual_ethusdt, futures_contract_es},
+            stubs::{
+                crypto_option_btc_deribit, crypto_perpetual_ethusdt, equity_aapl,
+                futures_contract_es,
+            },
         },
         orderbook::OrderBook,
         orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
@@ -6506,9 +6596,125 @@ mod tests {
         matching_engine::config::OrderMatchingEngineConfig,
         models::{
             fee::{FeeModel, FeeModelAny, FeeModelHandle},
-            fill::{FillModel, FillModelHandle},
+            fill::{FillModel, FillModelHandle, TickSlippageFillModel},
         },
     };
+
+    fn tick_slippage_engine(instrument: InstrumentAny) -> OrderMatchingEngine {
+        OrderMatchingEngine::new(
+            instrument,
+            1,
+            FillModelHandle::new(TickSlippageFillModel::new(7, 1.0, 1.0, Some(42)).unwrap()),
+            FeeModelAny::default().into(),
+            BookType::L2_MBP,
+            OmsType::Netting,
+            AccountType::Margin,
+            Rc::new(RefCell::new(TestClock::new())),
+            Rc::new(RefCell::new(Cache::default())),
+            OrderMatchingEngineConfig {
+                liquidity_consumption: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[rstest]
+    #[case(OrderSide::Buy, "100.00", "101.00", "100.07", "100.50")]
+    #[case(OrderSide::Sell, "100.00", "99.00", "99.93", "99.50")]
+    fn test_tick_slippage_protection_preserves_original_liquidity_levels(
+        #[case] side: OrderSide,
+        #[case] touch: &str,
+        #[case] next: &str,
+        #[case] expected: &str,
+        #[case] protection: &str,
+    ) {
+        let mut engine = tick_slippage_engine(InstrumentAny::Equity(equity_aapl()));
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(engine.instrument.id())
+            .side(side)
+            .quantity(Quantity::from(20))
+            .build();
+        let book_side = match side {
+            OrderSide::Buy => OrderSide::Sell,
+            OrderSide::Sell => OrderSide::Buy,
+        };
+        let fills = vec![
+            (Price::from(touch), Quantity::from(10)),
+            (Price::from(next), Quantity::from(20)),
+        ];
+
+        for (index, (price, size)) in fills.iter().enumerate() {
+            engine.book.add(
+                BookOrder::new(book_side, *price, *size, index as u64),
+                0,
+                0,
+                UnixNanos::default(),
+            );
+        }
+        let (adjusted, original) = engine
+            .prepare_market_fills(&order, fills, Some(Price::from(protection)))
+            .unwrap();
+        assert_eq!(adjusted, vec![(Price::from(expected), Quantity::from(10))]);
+        assert_eq!(original, Some(vec![Price::from(touch)]));
+        let consumed = engine.apply_liquidity_consumption(
+            adjusted.clone(),
+            side,
+            order.leaves_qty(),
+            original.as_deref(),
+        );
+        assert_eq!(consumed, adjusted);
+        assert!(
+            engine
+                .apply_liquidity_consumption(
+                    adjusted,
+                    side,
+                    order.leaves_qty(),
+                    original.as_deref()
+                )
+                .is_empty()
+        );
+    }
+
+    #[rstest]
+    fn test_tick_slippage_rejects_nonpositive_spot_prices_and_overflow() {
+        let mut engine = tick_slippage_engine(InstrumentAny::Equity(equity_aapl()));
+
+        for (side, price) in [
+            (OrderSide::Sell, Price::from("0.05")),
+            (OrderSide::Buy, Price::max(2)),
+        ] {
+            let order = OrderTestBuilder::new(OrderType::Market)
+                .instrument_id(engine.instrument.id())
+                .side(side)
+                .quantity(Quantity::from(1))
+                .build();
+            assert!(
+                engine
+                    .prepare_market_fills(&order, vec![(price, Quantity::from(1))], None)
+                    .is_err()
+            );
+        }
+    }
+
+    #[rstest]
+    fn test_tick_slippage_allows_negative_futures_prices() {
+        let mut engine = tick_slippage_engine(InstrumentAny::FuturesContract(futures_contract_es(
+            None, None,
+        )));
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(engine.instrument.id())
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from(1))
+            .build();
+        let (fills, _) = engine
+            .prepare_market_fills(
+                &order,
+                vec![(Price::from("-10.00"), Quantity::from(1))],
+                None,
+            )
+            .unwrap();
+        assert_eq!(fills, vec![(Price::from("-10.07"), Quantity::from(1))]);
+    }
 
     fn assert_valid_bar_tick_sizes(volume: Quantity, size_increment: Quantity) {
         let sizes = BarTickSizes::from_volume(volume, size_increment);

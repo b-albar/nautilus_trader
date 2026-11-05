@@ -28,8 +28,8 @@ use pyo3::prelude::*;
 use crate::models::fill::{
     BestPriceFillModel, CompetitionAwareFillModel, DefaultFillModel, FillModel, FillModelAny,
     FillModelHandle, LimitOrderPartialFillModel, MarketHoursFillModel, OneTickSlippageFillModel,
-    ProbabilisticFillModel, SizeAwareFillModel, ThreeTierFillModel, TwoTierFillModel,
-    VolumeSensitiveFillModel,
+    ProbabilisticFillModel, SizeAwareFillModel, ThreeTierFillModel, TickSlippageFillModel,
+    TwoTierFillModel, VolumeSensitiveFillModel,
 };
 
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.execution")]
@@ -163,6 +163,10 @@ pub fn pyobject_to_fill_model_any(obj: &Bound<'_, PyAny>) -> PyResult<FillModelA
         return Ok(FillModelAny::OneTickSlippage(m));
     }
 
+    if let Ok(m) = obj.extract::<TickSlippageFillModel>() {
+        return Ok(FillModelAny::TickSlippage(m));
+    }
+
     if let Ok(m) = obj.extract::<ProbabilisticFillModel>() {
         return Ok(FillModelAny::Probabilistic(m));
     }
@@ -235,6 +239,7 @@ pub fn fill_model_any_to_pyobject(py: Python<'_>, model: &FillModelAny) -> PyRes
         FillModelAny::Default(model) => Ok(Py::new(py, model.clone())?.into_any()),
         FillModelAny::BestPrice(model) => Ok(Py::new(py, model.clone())?.into_any()),
         FillModelAny::OneTickSlippage(model) => Ok(Py::new(py, model.clone())?.into_any()),
+        FillModelAny::TickSlippage(model) => Ok(Py::new(py, model.clone())?.into_any()),
         FillModelAny::Probabilistic(model) => Ok(Py::new(py, model.clone())?.into_any()),
         FillModelAny::TwoTier(model) => Ok(Py::new(py, model.clone())?.into_any()),
         FillModelAny::ThreeTier(model) => Ok(Py::new(py, model.clone())?.into_any()),
@@ -278,6 +283,35 @@ impl_fill_model_pymethods!(LimitOrderPartialFillModel);
 impl_fill_model_pymethods!(SizeAwareFillModel);
 impl_fill_model_pymethods!(VolumeSensitiveFillModel);
 impl_fill_model_pymethods!(MarketHoursFillModel);
+
+#[pymethods]
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+impl TickSlippageFillModel {
+    /// Fill model with configurable adverse ticks for market-order fills.
+    ///
+    /// Each market fill simulation draws once using `prob_slippage`. Priced orders
+    /// retain standard matching, and the post-fill one-tick adjustment is disabled.
+    #[new]
+    #[pyo3(signature = (slippage_ticks=1, prob_fill_on_limit=1.0, prob_slippage=0.0, random_seed=None))]
+    fn py_new(
+        slippage_ticks: u32,
+        prob_fill_on_limit: f64,
+        prob_slippage: f64,
+        random_seed: Option<u64>,
+    ) -> PyResult<Self> {
+        Self::new(
+            slippage_ticks,
+            prob_fill_on_limit,
+            prob_slippage,
+            random_seed,
+        )
+        .map_err(to_pyruntime_err)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("{self:?}")
+    }
+}
 
 #[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]

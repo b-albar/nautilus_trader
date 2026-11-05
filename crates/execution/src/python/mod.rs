@@ -42,6 +42,7 @@ pub fn execution(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::models::fill::DefaultFillModel>()?;
     m.add_class::<crate::models::fill::BestPriceFillModel>()?;
     m.add_class::<crate::models::fill::OneTickSlippageFillModel>()?;
+    m.add_class::<crate::models::fill::TickSlippageFillModel>()?;
     m.add_class::<crate::models::fill::ProbabilisticFillModel>()?;
     m.add_class::<crate::models::fill::TwoTierFillModel>()?;
     m.add_class::<crate::models::fill::ThreeTierFillModel>()?;

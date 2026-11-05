@@ -26,6 +26,7 @@ __all__ = [
     "SizeAwareFillModel",
     "StaticLatencyModel",
     "ThreeTierFillModel",
+    "TickSlippageFillModel",
     "TieredNotionalOptionFeeModel",
     "TwoTierFillModel",
     "VolumeSensitiveFillModel",
@@ -261,6 +262,16 @@ class StaticLatencyModel:
 class ThreeTierFillModel:
     def __init__(
         self, prob_fill_on_limit: float, prob_slippage: float, random_seed: int | None = ...
+    ) -> None: ...
+
+@typing.final
+class TickSlippageFillModel:
+    def __init__(
+        self,
+        slippage_ticks: int = 1,
+        prob_fill_on_limit: float = 1.0,
+        prob_slippage: float = 0.0,
+        random_seed: int | None = None,
     ) -> None: ...
 
 @typing.final
