@@ -30,6 +30,7 @@ use nautilus_network::{
     websocket::proxy::ProxyUrl,
 };
 use rust_decimal::Decimal;
+use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
     common::enums::PolymarketOrderSide,
@@ -37,8 +38,8 @@ use crate::{
         error::{Error, Result},
         models::{DataApiPosition, DataApiTrade},
         pagination::{
-            CollectAll, Completion, FetchOutcome, OffsetProtocol, PageFingerprint, PageReducer,
-            Paginator, encode_length_prefixed, fingerprint_multiset,
+            CollectAll, Completion, CursorProtocol, FetchOutcome, OffsetProtocol, PageFingerprint,
+            PageReducer, Paginator, encode_length_prefixed, fingerprint_multiset,
         },
     },
 };
@@ -75,7 +76,19 @@ pub(crate) fn build_polymarket_trade_id(transaction_hash: &str, asset: &str, seq
     format!("{hash_suffix}-{asset_suffix}-{seq:06}")
 }
 
-const POLYMARKET_DATA_API_URL: &str = "https://data-api.polymarket.com";
+const POLYMARKET_DATA_API_URL: &str = "https://data-api.polymarket.com/v2";
+
+#[derive(Deserialize)]
+struct DataApiPage<T> {
+    data: Vec<T>,
+    pagination: DataApiPagination,
+}
+
+#[derive(Deserialize)]
+struct DataApiPagination {
+    has_more: bool,
+    next_cursor: Option<String>,
+}
 
 fn position_page_fingerprint(rows: &[DataApiPosition]) -> PageFingerprint {
     let descriptors = rows
@@ -136,6 +149,7 @@ fn encode_decimal(output: &mut Vec<u8>, value: Decimal) {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum TradeTickStop {
     CallerCapped,
+    WindowComplete,
     VenueOffsetCeiling(OffsetCeilingSource),
 }
 
@@ -155,6 +169,95 @@ struct TradeTickReducer {
     start: Option<UnixNanos>,
     end: Option<UnixNanos>,
     limit: Option<usize>,
+}
+
+struct V2WindowRows {
+    rows: Vec<DataApiTrade>,
+    start: Option<i64>,
+    end: Option<i64>,
+    limit: usize,
+    oldest: Option<i64>,
+}
+
+impl PageReducer<DataApiTrade, Error> for V2WindowRows {
+    type Output = Vec<DataApiTrade>;
+    type Stop = TradeTickStop;
+
+    fn consume(&mut self, rows: Vec<DataApiTrade>) -> Result<Option<Self::Stop>> {
+        if rows
+            .windows(2)
+            .any(|pair| pair[0].timestamp < pair[1].timestamp)
+            || self
+                .oldest
+                .zip(rows.first())
+                .is_some_and(|(oldest, first)| first.timestamp > oldest)
+        {
+            return Err(Error::decode(
+                "Data API v2 trade feed is not ordered by descending timestamp",
+            ));
+        }
+        if let Some(last) = rows.last() {
+            self.oldest = Some(last.timestamp);
+        }
+        self.rows.extend(rows.into_iter().filter(|row| {
+            self.start.is_none_or(|start| row.timestamp >= start)
+                && self.end.is_none_or(|end| row.timestamp <= end)
+        }));
+        if self.rows.len() >= self.limit {
+            self.rows.truncate(self.limit);
+            return Ok(Some(TradeTickStop::CallerCapped));
+        }
+        Ok(self
+            .start
+            .zip(self.oldest)
+            .filter(|(start, oldest)| oldest < start)
+            .map(|_| TradeTickStop::WindowComplete))
+    }
+
+    fn finish(self, _completion: &Completion<Self::Stop>) -> Result<Self::Output> {
+        Ok(self.rows)
+    }
+}
+
+struct V2TradeTickReducer {
+    inner: TradeTickReducer,
+    oldest: Option<i64>,
+}
+
+impl PageReducer<DataApiTrade, anyhow::Error> for V2TradeTickReducer {
+    type Output = Vec<TradeTick>;
+    type Stop = TradeTickStop;
+
+    fn consume(&mut self, rows: Vec<DataApiTrade>) -> anyhow::Result<Option<Self::Stop>> {
+        anyhow::ensure!(
+            rows.windows(2)
+                .all(|pair| pair[0].timestamp >= pair[1].timestamp),
+            "Data API v2 trade feed is not ordered by descending timestamp"
+        );
+
+        if let (Some(oldest), Some(first)) = (self.oldest, rows.first()) {
+            anyhow::ensure!(
+                first.timestamp <= oldest,
+                "Data API v2 trade cursor moved backwards"
+            );
+        }
+
+        if let Some(last) = rows.last() {
+            self.oldest = Some(last.timestamp);
+        }
+        // Condition-scoped v2 feeds ignore start/end. Walk until strictly below the start,
+        // including every page that can contain another trade at the boundary second.
+        let complete = self.inner.start.is_some_and(|start| {
+            self.oldest
+                .is_some_and(|oldest| oldest < (start.as_u64() / 1_000_000_000) as i64)
+        });
+        let capped = self.inner.consume(rows)?;
+        Ok(capped.or(complete.then_some(TradeTickStop::WindowComplete)))
+    }
+
+    fn finish(self, completion: &Completion<Self::Stop>) -> anyhow::Result<Self::Output> {
+        self.inner.finish(completion)
+    }
 }
 
 impl PageReducer<DataApiTrade, anyhow::Error> for TradeTickReducer {
@@ -226,6 +329,149 @@ pub struct PolymarketDataApiHttpClient {
 }
 
 impl PolymarketDataApiHttpClient {
+    fn uses_v2(&self) -> bool {
+        self.base_url.ends_with("/v2")
+    }
+
+    async fn v2_page<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        params: &[(String, String)],
+    ) -> Result<DataApiPage<T>> {
+        let response = self
+            .client
+            .request_with_params(
+                Method::GET,
+                format!("{}{path}", self.base_url),
+                Some(&params),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .map_err(Error::from_http_client)?;
+
+        if !response.status.is_success() {
+            return Err(Error::from_status_code(
+                response.status.as_u16(),
+                &response.body,
+            ));
+        }
+        let page: DataApiPage<T> = serde_json::from_slice(&response.body).map_err(Error::Serde)?;
+
+        if page.pagination.has_more != page.pagination.next_cursor.is_some()
+            || page
+                .pagination
+                .next_cursor
+                .as_ref()
+                .is_some_and(|cursor| cursor.trim().is_empty())
+        {
+            return Err(Error::decode(
+                "Data API v2 pagination does not attest a complete page",
+            ));
+        }
+        Ok(page)
+    }
+
+    async fn get_positions_v2(&self, user_address: &str) -> Result<Vec<DataApiPosition>> {
+        let paginator = Paginator::new(
+            "/positions",
+            CursorProtocol::<Infallible>::gamma("/positions"),
+            CollectAll::<DataApiPosition>::new(),
+        );
+        let completed = paginator
+            .run(
+                |cursor| async move {
+                    let mut params = vec![
+                        ("user".to_string(), user_address.to_string()),
+                        ("limit".to_string(), "1000".to_string()),
+                        ("status".to_string(), "OPEN".to_string()),
+                        ("filter_type".to_string(), "TOKENS".to_string()),
+                        ("filter_amount".to_string(), "0.000000001".to_string()),
+                        ("include_archived".to_string(), "true".to_string()),
+                    ];
+
+                    if let Some(cursor) = cursor {
+                        params.push(("cursor".to_string(), cursor.as_ref().to_string()));
+                    }
+                    let page = self.v2_page("/positions", &params).await?;
+                    Ok(FetchOutcome::Page {
+                        rows: page.data,
+                        wire: page.pagination.next_cursor,
+                    })
+                },
+                |e| Error::decode(e.to_string()),
+            )
+            .await?;
+
+        match completed.completion {
+            Completion::WireExhausted => Ok(completed.output),
+            Completion::Stopped(never) => match never {},
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn request_trade_ticks_v2(
+        &self,
+        instrument_id: InstrumentId,
+        condition_id: &str,
+        token_id: &str,
+        price_precision: u8,
+        size_precision: u8,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        limit: Option<u32>,
+    ) -> anyhow::Result<Vec<TradeTick>> {
+        if let Some(start) = start {
+            let now = nautilus_core::time::get_atomic_clock_realtime()
+                .get_time_ns()
+                .as_u64();
+            anyhow::ensure!(
+                start.as_u64() >= now.saturating_sub(1095 * 86400 * 1_000_000_000),
+                "Data API v2 condition trade history covers the last three years; use an archival source for older trades"
+            );
+        }
+        let reducer = V2TradeTickReducer {
+            inner: TradeTickReducer {
+                rows: Vec::new(),
+                instrument_id,
+                condition_id: condition_id.to_string(),
+                token_id: token_id.to_string(),
+                price_precision,
+                size_precision,
+                start,
+                end,
+                limit: limit.map(|value| value as usize),
+            },
+            oldest: None,
+        };
+        let paginator = Paginator::new("/trades", CursorProtocol::gamma("/trades"), reducer);
+        let completed = paginator
+            .run(
+                |cursor| async move {
+                    let mut params = vec![
+                        ("condition".to_string(), condition_id.to_string()),
+                        ("limit".to_string(), "1000".to_string()),
+                        ("taker_only".to_string(), "true".to_string()),
+                        ("filter_type".to_string(), "TOKENS".to_string()),
+                        ("filter_amount".to_string(), "0.000000001".to_string()),
+                    ];
+
+                    if let Some(cursor) = cursor {
+                        params.push(("cursor".to_string(), cursor.as_ref().to_string()));
+                    }
+                    let page = self.v2_page("/trades", &params).await?;
+                    Ok(FetchOutcome::Page {
+                        rows: validate_trade_page_scope(page.data, condition_id)?,
+                        wire: page.pagination.next_cursor,
+                    })
+                },
+                anyhow::Error::new,
+            )
+            .await?;
+        Ok(completed.output)
+    }
     /// Creates a new [`PolymarketDataApiHttpClient`].
     ///
     /// # Errors
@@ -263,13 +509,17 @@ impl PolymarketDataApiHttpClient {
 
     /// Fetches all positions for a user from the Data API.
     ///
-    /// Paginates through `GET /positions?user={address}&sizeThreshold=0`
-    /// until a partial page is returned. Fails if the venue's maximum supported offset is
-    /// exhausted before the response is complete.
+    /// The default v2 endpoint follows opaque cursors with a dust filter below native
+    /// quantity precision. Explicit legacy base URLs retain offset pagination and fail
+    /// if the venue's maximum supported offset is exhausted before completion.
     pub async fn get_positions(&self, user_address: &str) -> Result<Vec<DataApiPosition>> {
         // Polymarket defines the `/positions` maximum offset as 10,000 inclusive
         const MAX_OFFSET: u32 = 10_000;
         const PAGE_SIZE: usize = 100;
+
+        if self.uses_v2() {
+            return self.get_positions_v2(user_address).await;
+        }
 
         let protocol = OffsetProtocol::<DataApiPosition, Infallible>::new(
             "/positions",
@@ -350,6 +600,55 @@ impl PolymarketDataApiHttpClient {
         start: Option<i64>,
         end: Option<i64>,
     ) -> Result<Vec<DataApiTrade>> {
+        if self.uses_v2() {
+            if offset.unwrap_or_default() != 0 {
+                return Err(Error::decode(
+                    "Data API v2 uses opaque cursors; numeric offsets are unsupported",
+                ));
+            }
+            if start.zip(end).is_some_and(|(start, end)| start > end) {
+                return Err(Error::decode("Trade start must not exceed end"));
+            }
+            if limit == Some(0) {
+                return Ok(Vec::new());
+            }
+            let paginator = Paginator::new(
+                "/trades",
+                CursorProtocol::gamma("/trades"),
+                V2WindowRows {
+                    rows: Vec::new(),
+                    start,
+                    end,
+                    limit: limit.unwrap_or(1000) as usize,
+                    oldest: None,
+                },
+            );
+            let completed = paginator
+                .run(
+                    |cursor| async move {
+                        let mut params = vec![
+                            ("condition".to_string(), condition_id.to_string()),
+                            ("limit".to_string(), "1000".to_string()),
+                            ("taker_only".to_string(), "true".to_string()),
+                            ("filter_type".to_string(), "TOKENS".to_string()),
+                            ("filter_amount".to_string(), "0.000000001".to_string()),
+                        ];
+                        if let Some(cursor) = cursor {
+                            params.push(("cursor".to_string(), cursor.as_ref().to_string()));
+                        }
+                        let page = self.v2_page("/trades", &params).await?;
+                        let rows = validate_trade_page_scope(page.data, condition_id)
+                            .map_err(|e| Error::decode(e.to_string()))?;
+                        Ok(FetchOutcome::Page {
+                            rows,
+                            wire: page.pagination.next_cursor,
+                        })
+                    },
+                    |e| Error::decode(e.to_string()),
+                )
+                .await?;
+            return Ok(completed.output);
+        }
         let mut params = vec![("market".to_string(), condition_id.to_string())];
 
         if let Some(l) = limit {
@@ -420,6 +719,21 @@ impl PolymarketDataApiHttpClient {
             anyhow::bail!("limit must be greater than zero");
         }
 
+        if self.uses_v2() {
+            return self
+                .request_trade_ticks_v2(
+                    instrument_id,
+                    condition_id,
+                    token_id,
+                    price_precision,
+                    size_precision,
+                    start,
+                    end,
+                    limit,
+                )
+                .await;
+        }
+
         let start_secs = start.map(|value| (value.as_u64() / 1_000_000_000) as i64);
         let end_secs = end.map(|value| (value.as_u64() / 1_000_000_000) as i64);
         let protocol = OffsetProtocol::new(
@@ -473,7 +787,8 @@ impl PolymarketDataApiHttpClient {
             .await?;
 
         match completed.completion {
-            Completion::WireExhausted | Completion::Stopped(TradeTickStop::CallerCapped) => {
+            Completion::WireExhausted
+            | Completion::Stopped(TradeTickStop::CallerCapped | TradeTickStop::WindowComplete) => {
                 Ok(completed.output)
             }
             Completion::Stopped(TradeTickStop::VenueOffsetCeiling(OffsetCeilingSource::Local)) => {

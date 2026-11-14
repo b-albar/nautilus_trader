@@ -266,6 +266,32 @@ impl PyPolymarketDataLoader {
         })
     }
 
+    /// Creates a historical loader from Gamma's immutable outcome-token identities.
+    ///
+    /// Archived markets may no longer publish tokens through CLOB. This path uses Gamma's
+    /// definitions without changing the strict CLOB bootstrap used for live markets.
+    #[staticmethod]
+    #[pyo3(signature = (slug, token_index=0, base_url_gamma=None, base_url_data_api=None, timeout_secs=10))]
+    fn from_gamma_market_slug<'py>(
+        py: Python<'py>,
+        slug: String,
+        token_index: isize,
+        base_url_gamma: Option<String>,
+        base_url_data_api: Option<String>,
+        timeout_secs: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        validate_non_empty("slug", &slug)?;
+        validate_token_index(token_index)?;
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let gamma = gamma_client(base_url_gamma, timeout_secs)?;
+            let data_api = data_api_client(base_url_data_api, timeout_secs)?;
+            let market = request_market_by_slug(&gamma, &slug).await?;
+            let loader = build_loader_from_gamma(market, token_index as usize, data_api)?;
+            Python::attach(|py| Py::new(py, loader).map(Py::into_any))
+        })
+    }
+
     /// Creates one loader for every market in a Gamma event slug.
     #[staticmethod]
     #[pyo3(signature = (
@@ -523,6 +549,40 @@ fn build_loader_from_details(
         token_id,
         condition_id,
         resolution_metadata,
+        data_api_client,
+    })
+}
+
+fn build_loader_from_gamma(
+    market: GammaMarket,
+    token_index: usize,
+    data_api_client: PolymarketDataApiHttpClient,
+) -> PyResult<PyPolymarketDataLoader> {
+    let def = parse_gamma_market(&market)
+        .map_err(to_pyvalue_err)?
+        .into_iter()
+        .nth(token_index)
+        .ok_or_else(|| to_pyvalue_err("Selected token has no Gamma instrument definition"))?;
+    if def.token_id.trim().is_empty() || def.outcome.inner().trim().is_empty() {
+        return Err(to_pyvalue_err(
+            "Gamma outcome token ID and label must be nonempty",
+        ));
+    }
+    let InstrumentAny::BinaryOption(instrument) =
+        create_instrument_from_def(&def, get_atomic_clock_realtime().get_time_ns())
+            .map_err(to_pyvalue_err)?
+    else {
+        return Err(to_pyruntime_err("Expected a BinaryOption instrument"));
+    };
+    Ok(PyPolymarketDataLoader {
+        instrument,
+        token_id: def.token_id.to_string(),
+        condition_id: market.condition_id,
+        resolution_metadata: json!({
+            "closed": market.closed,
+            "closedTime": market.closed_time,
+            "umaResolutionStatus": market.uma_resolution_status,
+        }),
         data_api_client,
     })
 }
@@ -893,5 +953,30 @@ mod tests {
                 .to_string()
                 .contains("does not match Gamma condition ID")
         );
+    }
+
+    #[rstest]
+    fn gamma_history_preserves_outcome_identity_without_clob_or_future_resolution() {
+        let mut market = gamma_market();
+        market.clob_token_ids = r#"["yes-token", "no-token"]"#.to_string();
+        market.outcomes = r#"["Yes", "No"]"#.to_string();
+        let loader = build_loader_from_gamma(market, 1, data_api()).expect("Gamma loader");
+        assert_eq!(loader.token_id, "no-token");
+        assert_eq!(loader.condition_id, "0xcondition");
+        assert_eq!(
+            loader.instrument.outcome.map(|value| value.to_string()),
+            Some("No".to_string())
+        );
+        let info = loader.instrument.info.as_ref().expect("instrument info");
+        assert!(!info.contains_key("closed"));
+        assert!(!info.contains_key("winner"));
+        assert!(!info.contains_key("umaResolutionStatus"));
+        assert_eq!(loader.resolution_metadata["closed"], true);
+    }
+
+    #[rstest]
+    fn gamma_history_rejects_missing_outcome_tokens() {
+        Python::initialize();
+        assert!(build_loader_from_gamma(gamma_market(), 0, data_api()).is_err());
     }
 }

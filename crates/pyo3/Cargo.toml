@@ -23,13 +23,32 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = ["full-adapters"]
-full-adapters = ["dep:nautilus-architect-ax", "dep:nautilus-binance", "dep:nautilus-bitmex", "dep:nautilus-bybit", "dep:nautilus-coinbase", "dep:nautilus-deribit", "dep:nautilus-derive", "dep:nautilus-dydx", "dep:nautilus-hyperliquid", "dep:nautilus-interactive-brokers", "dep:nautilus-kraken", "dep:nautilus-lighter", "dep:nautilus-okx", "dep:nautilus-polymarket", "dep:nautilus-tardis"]
+full-adapters = [
+  "dep:nautilus-architect-ax",
+  "dep:nautilus-binance",
+  "dep:nautilus-bitmex",
+  "dep:nautilus-bybit",
+  "dep:nautilus-coinbase",
+  "dep:nautilus-deribit",
+  "dep:nautilus-derive",
+  "dep:nautilus-dydx",
+  "dep:nautilus-hyperliquid",
+  "dep:nautilus-interactive-brokers",
+  "dep:nautilus-kraken",
+  "dep:nautilus-lighter",
+  "dep:nautilus-okx",
+  "dep:nautilus-polymarket",
+  "dep:nautilus-tardis",
+]
 arrow = [
   "nautilus-deribit?/arrow",
   "nautilus-hyperliquid?/arrow",
   "nautilus-serialization/arrow",
 ]
 betfair = ["dep:nautilus-betfair", "nautilus-betfair/python"]
+coinbase = ["dep:nautilus-coinbase"]
+hyperliquid = ["dep:nautilus-hyperliquid"]
+polymarket = ["dep:nautilus-polymarket"]
 defi = [
   "dep:nautilus-blockchain",
   "nautilus-backtest/defi",
@@ -139,7 +158,9 @@ nautilus-trading = { workspace = true, features = ["python"] }
 
 # Adapters
 nautilus-alpaca = { workspace = true, features = ["python"] }
-nautilus-architect-ax = { workspace = true, optional = true, features = ["python"] }
+nautilus-architect-ax = { workspace = true, optional = true, features = [
+  "python",
+] }
 nautilus-betfair = { workspace = true, optional = true }
 nautilus-binance = { workspace = true, optional = true, features = ["python"] }
 nautilus-bitmex = { workspace = true, optional = true, features = ["python"] }
@@ -152,14 +173,23 @@ nautilus-databento = { workspace = true, features = ["python", "live"] }
 nautilus-deribit = { workspace = true, optional = true, features = ["python"] }
 nautilus-derive = { workspace = true, optional = true, features = ["python"] }
 nautilus-dydx = { workspace = true, optional = true, features = ["python"] }
-nautilus-hyperliquid = { workspace = true, optional = true, features = ["python"] }
-nautilus-interactive-brokers = { workspace = true, optional = true, features = ["python"] }
+nautilus-hyperliquid = { workspace = true, optional = true, features = [
+  "python",
+] }
+nautilus-interactive-brokers = { workspace = true, optional = true, features = [
+  "python",
+] }
 nautilus-kraken = { workspace = true, optional = true, features = ["python"] }
 nautilus-lighter = { workspace = true, optional = true, features = ["python"] }
 nautilus-okx = { workspace = true, optional = true, features = ["python"] }
-nautilus-polymarket = { workspace = true, optional = true, features = ["python"] }
+nautilus-polymarket = { workspace = true, optional = true, features = [
+  "python",
+] }
 nautilus-sandbox = { workspace = true, features = ["python"] }
-nautilus-tardis = { workspace = true, optional = true, features = ["python", "replay"] }
+nautilus-tardis = { workspace = true, optional = true, features = [
+  "python",
+  "replay",
+] }
 
 pyo3 = { workspace = true }
 pyo3-stub-gen = { workspace = true }

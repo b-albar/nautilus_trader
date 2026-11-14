@@ -26,6 +26,9 @@ __all__ = [
     "NodeState",
     "PluginConfig",
     "PortfolioConfig",
+    "PythonExecutionClientConfig",
+    "PythonExecutionClientFactory",
+    "PythonExecutionEventSink",
     "QueueMonitorConfig",
     "RoutingConfig",
 ]
@@ -454,6 +457,31 @@ class LiveNodeHandle:
     def set_max_notional_per_order(
         self, instrument_id: model.InstrumentId, max_notional: str
     ) -> None: ...
+
+@typing.final
+class PythonExecutionClientConfig:
+    def __init__(
+        self, account_id: model.AccountId, venue: model.Venue, transport: typing.Any
+    ) -> None: ...
+
+@typing.final
+class PythonExecutionClientFactory:
+    def __init__(self) -> None: ...
+    def name(self) -> str: ...
+
+@typing.final
+class PythonExecutionEventSink:
+    def order_event(self, event: typing.Any) -> None: ...
+    def account_state(
+        self,
+        balances: typing.Sequence[model.AccountBalance],
+        margins: typing.Sequence[model.MarginBalance],
+        ts_event: int,
+        info_json: str | None = None,
+    ) -> None: ...
+    def order_report(self, report: model.OrderStatusReport) -> None: ...
+    def fill_report(self, report: model.FillReport) -> None: ...
+    def position_report(self, report: model.PositionStatusReport) -> None: ...
 
 @typing.final
 class QueueMonitorConfig:

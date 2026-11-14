@@ -620,7 +620,7 @@ impl LiveNode {
         }
     }
 
-    fn apply_pending_risk_updates(&mut self) {
+    fn apply_pending_risk_updates(&self) {
         for (instrument_id, max_notional) in self.handle.take_risk_notional_updates() {
             self.kernel
                 .risk_engine()

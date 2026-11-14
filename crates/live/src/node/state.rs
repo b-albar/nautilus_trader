@@ -213,6 +213,10 @@ impl LiveNodeHandle {
     /// Repeated updates for one instrument are coalesced before the node's next
     /// maintenance tick. The live event-loop thread applies the change, avoiding
     /// cross-thread access to the risk engine's `Rc<RefCell<_>>` state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `max_notional` is not positive.
     pub fn set_max_notional_per_order(
         &self,
         instrument_id: InstrumentId,

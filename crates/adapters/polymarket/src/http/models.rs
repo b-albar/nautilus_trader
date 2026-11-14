@@ -507,9 +507,11 @@ pub struct ClobMarketResponse {
 /// A position from the Polymarket Data API `GET /positions` endpoint.
 #[derive(Clone, Debug, Deserialize)]
 pub struct DataApiPosition {
+    #[serde(alias = "token_id")]
     pub asset: String,
     #[serde(alias = "conditionId", alias = "condition_id")]
     pub condition_id: String,
+    #[serde(alias = "current_size")]
     pub size: Decimal,
     #[serde(alias = "avgPrice", alias = "avg_price")]
     pub avg_price: Option<Decimal>,
@@ -519,8 +521,11 @@ pub struct DataApiPosition {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DataApiTrade {
+    #[serde(alias = "proxy_wallet")]
     pub proxy_wallet: Option<String>,
+    #[serde(alias = "token_id")]
     pub asset: String,
+    #[serde(alias = "condition_id")]
     pub condition_id: String,
     pub side: PolymarketOrderSide,
     #[serde(deserialize_with = "deserialize_decimal_from_json_number")]
@@ -539,6 +544,7 @@ pub struct DataApiTrade {
     pub bio: Option<String>,
     pub profile_image: Option<String>,
     pub profile_image_optimized: Option<String>,
+    #[serde(alias = "transaction_hash")]
     pub transaction_hash: String,
 }
 

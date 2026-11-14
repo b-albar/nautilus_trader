@@ -376,6 +376,14 @@ class PolymarketDataLoader:
         timeout_secs: int = 10,
     ) -> typing.Any: ...
     @staticmethod
+    def from_gamma_market_slug(
+        slug: str,
+        token_index: int = 0,
+        base_url_gamma: str | None = None,
+        base_url_data_api: str | None = None,
+        timeout_secs: int = 10,
+    ) -> typing.Any: ...
+    @staticmethod
     def from_event_slug(
         slug: str,
         token_index: int = 0,

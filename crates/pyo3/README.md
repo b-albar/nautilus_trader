@@ -23,11 +23,15 @@ This crate provides feature flags to control source code inclusion during compil
 
 - `arrow`: Enables Apache Arrow support in dependent crates.
 - `betfair`: Enables the Betfair adapter and its Python bindings.
+- `coinbase`: Enable the native Coinbase adapter.
 - `defi`: Enables DeFi (Decentralized Finance) support, including blockchain adapters.
 - `extension-module`: Builds as a Python extension module and is automatically enabled by `maturin`.
+- `full-adapters`: Enable the complete adapter set (default).
 - `high-precision`: Uses 128-bit value types throughout the workspace.
+- `hyperliquid`: Enable the native Hyperliquid adapter.
 - `hypersync`: Enables [`hypersync-client`](https://crates.io/crates/hypersync-client) support for the blockchain adapter.
 - `mimalloc`: Sets [mimalloc](https://crates.io/crates/mimalloc) as Rust's global allocator.
+- `polymarket`: Enable the native Polymarket adapter.
 - `postgres`: Enables PostgreSQL (sqlx) back-ends in dependent crates.
 - `redis`: Enables Redis based infrastructure in dependent crates.
 - `tracing-bridge`: Enables the `tracing` subscriber bridge for log integration.
