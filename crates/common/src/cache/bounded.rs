@@ -36,7 +36,7 @@ impl<T> BoundedVecDeque<T> {
         check_positive_usize(capacity, stringify!(capacity)).expect_display(FAILED);
 
         Self {
-            inner: VecDeque::with_capacity(capacity),
+            inner: VecDeque::new(),
             capacity,
         }
     }
@@ -45,6 +45,15 @@ impl<T> BoundedVecDeque<T> {
     pub(super) fn push_front(&mut self, item: T) {
         if self.inner.len() >= self.capacity {
             self.inner.pop_back();
+        }
+        // Grow with observed history, capping the final allocation at the retention limit
+        if self.inner.len() == self.inner.capacity() {
+            let additional = self
+                .inner
+                .len()
+                .max(4)
+                .min(self.capacity - self.inner.len());
+            self.inner.reserve_exact(additional);
         }
         self.inner.push_front(item);
     }
@@ -87,6 +96,23 @@ mod tests {
         assert_eq!(deque.len(), 0);
         assert_eq!(deque.front(), None);
         assert_eq!(deque.get(0), None);
+    }
+
+    #[rstest]
+    fn test_sparse_history_allocates_on_demand() {
+        let mut deque = BoundedVecDeque::new(1_000);
+
+        assert_eq!(deque.inner.capacity(), 0);
+        deque.push_front(1_u64);
+        assert!(deque.inner.capacity() < 1_000);
+
+        for i in 2..=2_000 {
+            deque.push_front(i);
+        }
+        assert_eq!(deque.inner.capacity(), 1_000);
+        assert_eq!(deque.len(), 1_000);
+        assert_eq!(deque.front(), Some(&2_000));
+        assert_eq!(deque.get(999), Some(&1_001));
     }
 
     #[rstest]
