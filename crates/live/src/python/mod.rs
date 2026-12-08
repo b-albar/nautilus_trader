@@ -15,6 +15,7 @@
 
 //! Python bindings from [PyO3](https://pyo3.rs).
 
+pub mod bar_data;
 pub mod config;
 pub mod execution;
 pub mod node;
@@ -36,6 +37,7 @@ pyo3_stub_gen::reexport_module_members!(
 #[pymodule]
 pub fn live(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     execution::register(m)?;
+    bar_data::register(m)?;
     m.add_class::<node::PyLiveNode>()?;
     m.add_class::<node::PyLiveNodeHandle>()?;
     m.add_class::<node::PyLiveNodeBuilder>()?;

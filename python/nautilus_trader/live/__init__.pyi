@@ -26,6 +26,9 @@ __all__ = [
     "NodeState",
     "PluginConfig",
     "PortfolioConfig",
+    "PythonBarDataClientConfig",
+    "PythonBarDataClientFactory",
+    "PythonBarDataEventSink",
     "PythonExecutionClientConfig",
     "PythonExecutionClientFactory",
     "PythonExecutionEventSink",
@@ -457,6 +460,19 @@ class LiveNodeHandle:
     def set_max_notional_per_order(
         self, instrument_id: model.InstrumentId, max_notional: str
     ) -> None: ...
+
+@typing.final
+class PythonBarDataClientConfig:
+    def __init__(self, instrument: typing.Any, transport: typing.Any) -> None: ...
+
+@typing.final
+class PythonBarDataClientFactory:
+    def __init__(self) -> None: ...
+    def name(self) -> str: ...
+
+@typing.final
+class PythonBarDataEventSink:
+    def bar(self, bar: model.Bar) -> None: ...
 
 @typing.final
 class PythonExecutionClientConfig:
